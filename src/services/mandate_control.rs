@@ -121,6 +121,8 @@ impl MandateControlService for MandateControlServiceImpl {
                 )
                 .map_err(|e| ConnectError::internal(format!("insert idempotency_key: {e}")))?;
 
+                crate::services::radar::record_oco_task_started(&tx)?;
+
                 let rec = load_mandate_record(&tx, &mandate.mandate_id)?
                     .ok_or_else(|| ConnectError::internal("created mandate not found"))?;
                 tx.commit()

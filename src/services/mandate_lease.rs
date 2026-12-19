@@ -439,6 +439,10 @@ impl MandateLeaseService for MandateLeaseServiceImpl {
                     .map_err(|e| ConnectError::internal(format!("insert triage_item: {e}")))?;
                 }
 
+                if let Some(usage) = req.usage.as_option() {
+                    crate::services::radar::record_oco_usage(&tx, usage)?;
+                }
+
                 tx.commit()
                     .map_err(|e| ConnectError::internal(format!("commit complete_mandate: {e}")))?;
                 true

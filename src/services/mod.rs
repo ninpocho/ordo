@@ -1,6 +1,8 @@
 pub mod helpers;
+pub mod inbox;
 pub mod mandate_control;
 pub mod mandate_lease;
+pub mod radar;
 pub mod runner;
 pub mod spool;
 
@@ -11,8 +13,10 @@ use axum::{Router as AxumRouter, middleware};
 use connectrpc::{ConnectRpcService, Router as ConnectRouter};
 
 use crate::auth::require_scope_middleware;
+use crate::services::inbox::InboxServiceImpl;
 use crate::services::mandate_control::MandateControlServiceImpl;
 use crate::services::mandate_lease::MandateLeaseServiceImpl;
+use crate::services::radar::RadarServiceImpl;
 use crate::services::runner::RunnerServiceImpl;
 use crate::services::spool::SpoolServiceImpl;
 use crate::state::AppState;
@@ -29,6 +33,12 @@ pub fn build_app(state: Arc<AppState>) -> AxumRouter {
             state: Arc::clone(&state),
         }))
         .add_service(Arc::new(MandateControlServiceImpl {
+            state: Arc::clone(&state),
+        }))
+        .add_service(Arc::new(InboxServiceImpl {
+            state: Arc::clone(&state),
+        }))
+        .add_service(Arc::new(RadarServiceImpl {
             state: Arc::clone(&state),
         }));
 

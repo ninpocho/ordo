@@ -129,6 +129,12 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     PRIMARY KEY (scope, idempotency_key)
 );
 
+CREATE TABLE IF NOT EXISTS watch_rules (
+    watch_id TEXT PRIMARY KEY,
+    rule_bytes BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS oco_budget_daily (
     window_date_utc TEXT PRIMARY KEY,
     cost_cap_usd REAL NOT NULL DEFAULT 10.0,
