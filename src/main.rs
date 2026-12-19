@@ -22,6 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env().map_err(|e| format!("config error: {e}"))?;
     let bind_addr = config.bind_addr;
     let state = Arc::new(AppState::initialize(config)?);
+    ordo::reaper::spawn_background_reaper(Arc::clone(&state), std::time::Duration::from_secs(10));
     let app = build_app(state);
 
     let listener = TcpListener::bind(bind_addr).await?;
