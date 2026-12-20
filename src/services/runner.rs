@@ -9,6 +9,7 @@ use yezelhlev::ordo::orgy::v1::{
     HeartbeatRequest, HeartbeatResponse, RegisterRunnerRequest, RegisterRunnerResponse,
 };
 
+use crate::auth::enforce_bound_node;
 use crate::state::AppState;
 
 pub struct RunnerServiceImpl {
@@ -29,11 +30,12 @@ fn now_timestamp() -> (String, Timestamp) {
 impl RunnerService for RunnerServiceImpl {
     async fn register_runner<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, RegisterRunnerRequest>,
     ) -> ServiceResult<RegisterRunnerResponse> {
         let req = request.view();
         let node_id = req.node_id.to_string();
+        enforce_bound_node(&ctx, &node_id)?;
         let boot_id = req.boot_id.to_string();
         let profile = req.profile.to_i32();
         let max_concurrency = req.max_concurrency;
@@ -122,11 +124,12 @@ impl RunnerService for RunnerServiceImpl {
 
     async fn heartbeat<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, HeartbeatRequest>,
     ) -> ServiceResult<HeartbeatResponse> {
         let req = request.view();
         let node_id = req.node_id.to_string();
+        enforce_bound_node(&ctx, &node_id)?;
         let boot_id = req.boot_id.to_string();
         let available_slots = req.available_slots;
         let (now_iso, now_ts) = now_timestamp();

@@ -1,11 +1,12 @@
-use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use buffa::Message;
 use chrono::{DateTime, Duration, Utc};
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
 use rusqlite::{OptionalExtension, params};
+use tokio::io::AsyncReadExt;
 use yezelhlev::common::v1::ContentFingerprint;
 use yezelhlev::connect::ordo::giftia::v1::MandateControlService;
 use yezelhlev::ordo::giftia::v1::{
@@ -95,6 +96,8 @@ impl MandateControlService for MandateControlServiceImpl {
                 tx.commit().ok();
                 (rec, true)
             } else {
+                crate::services::radar::ensure_oco_not_tripped(&tx)?;
+
                 tx.execute(
                     "INSERT INTO mandates \
                      (mandate_id, stage, spec_type, mandate_bytes, required_capabilities_json, \
@@ -236,8 +239,34 @@ impl MandateControlService for MandateControlServiceImpl {
                 .transaction()
                 .map_err(|e| ConnectError::internal(format!("begin tx: {e}")))?;
 
-            let updated = tx
-                .execute(
+            let current_status: Option<i32> = tx
+                .query_row(
+                    "SELECT status FROM mandates WHERE mandate_id = ?1",
+                    params![&req.mandate_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ConnectError::internal(format!("lookup mandate status: {e}")))?;
+
+            let Some(current_status) = current_status else {
+                return Err(ConnectError::not_found(format!(
+                    "mandate '{}' not found",
+                    req.mandate_id
+                )));
+            };
+
+            // Only non-terminal mandates can transition to Cancelled; Cancelled itself is idempotent.
+            if current_status == MandateStatus::Succeeded as i32
+                || current_status == MandateStatus::Failed as i32
+            {
+                return Err(ConnectError::failed_precondition(format!(
+                    "cannot cancel terminal mandate '{}' (status={current_status})",
+                    req.mandate_id
+                )));
+            }
+
+            if current_status != MandateStatus::Cancelled as i32 {
+                tx.execute(
                     "UPDATE mandates SET status = ?1, summary = COALESCE(?2, summary), \
                      updated_at = ?3, completed_at = COALESCE(completed_at, ?3) \
                      WHERE mandate_id = ?4",
@@ -249,19 +278,14 @@ impl MandateControlService for MandateControlServiceImpl {
                     ],
                 )
                 .map_err(|e| ConnectError::internal(format!("cancel mandate: {e}")))?;
-            if updated == 0 {
-                return Err(ConnectError::not_found(format!(
-                    "mandate '{}' not found",
-                    req.mandate_id
-                )));
-            }
 
-            // Signal any active lease to abort on next heartbeat/renew.
-            tx.execute(
-                "UPDATE leases SET aborted = 1 WHERE mandate_id = ?1 AND settled_at IS NULL",
-                params![&req.mandate_id],
-            )
-            .map_err(|e| ConnectError::internal(format!("flag active lease aborted: {e}")))?;
+                // Signal any active lease to abort on next heartbeat/renew.
+                tx.execute(
+                    "UPDATE leases SET aborted = 1 WHERE mandate_id = ?1 AND settled_at IS NULL",
+                    params![&req.mandate_id],
+                )
+                .map_err(|e| ConnectError::internal(format!("flag active lease aborted: {e}")))?;
+            }
 
             let rec = load_mandate_record(&tx, &req.mandate_id)?
                 .ok_or_else(|| ConnectError::not_found("mandate missing after cancel"))?;
@@ -312,29 +336,38 @@ impl MandateControlService for MandateControlServiceImpl {
         // Subscribe BEFORE querying SQLite so zero live events are lost between replay and tail.
         let mut rx = self.state.event_tx.subscribe();
 
-        let history = {
+        let (history, initial_status) = {
             let conn = self
                 .state
                 .db
                 .lock()
                 .map_err(|_| ConnectError::internal("db mutex poisoned"))?;
-            let exists: Option<i64> = conn
+            let status: Option<i32> = conn
                 .query_row(
-                    "SELECT 1 FROM mandates WHERE mandate_id = ?1",
+                    "SELECT status FROM mandates WHERE mandate_id = ?1",
                     params![&mandate_id],
                     |r| r.get(0),
                 )
                 .optional()
                 .map_err(|e| ConnectError::internal(format!("check mandate exists: {e}")))?;
-            if exists.is_none() {
+            let Some(status) = status else {
                 return Err(ConnectError::not_found(format!(
                     "mandate '{mandate_id}' not found"
                 )));
-            }
-            load_mandate_events(&conn, &mandate_id, req.after_seq, 500)?
+            };
+            let events = load_mandate_events(&conn, &mandate_id, req.after_seq, 500)?;
+            (events, status)
+        };
+
+        let is_terminal = |st: i32| {
+            st == MandateStatus::AwaitingApproval as i32
+                || st == MandateStatus::Succeeded as i32
+                || st == MandateStatus::Failed as i32
+                || st == MandateStatus::Cancelled as i32
         };
 
         let mut last_sent_seq = req.after_seq;
+        let state = Arc::clone(&self.state);
         let (tx, mut mpsc_rx) =
             tokio::sync::mpsc::channel::<Result<WatchMandateEventsResponse, ConnectError>>(64);
 
@@ -353,25 +386,89 @@ impl MandateControlService for MandateControlServiceImpl {
                 }
             }
 
+            if is_terminal(initial_status) {
+                return;
+            }
+
+            let mut status_tick = tokio::time::interval(StdDuration::from_millis(500));
+            status_tick.tick().await;
+
             loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        if ev.mandate_id == mandate_id && ev.seq > last_sent_seq {
-                            last_sent_seq = ev.seq;
-                            if tx
-                                .send(Ok(WatchMandateEventsResponse {
-                                    event: buffa::MessageField::some(ev),
-                                    ..Default::default()
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return;
+                tokio::select! {
+                    recv = rx.recv() => match recv {
+                        Ok(ev) => {
+                            if ev.mandate_id == mandate_id && ev.seq > last_sent_seq {
+                                last_sent_seq = ev.seq;
+                                if tx
+                                    .send(Ok(WatchMandateEventsResponse {
+                                        event: buffa::MessageField::some(ev),
+                                        ..Default::default()
+                                    }))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // Catch up any missed events directly from SQLite.
+                            let missed = {
+                                state.db.lock().ok().and_then(|conn| {
+                                    load_mandate_events(&conn, &mandate_id, last_sent_seq, 500).ok()
+                                })
+                            };
+                            if let Some(events) = missed {
+                                for ev in events {
+                                    last_sent_seq = last_sent_seq.max(ev.seq);
+                                    if tx
+                                        .send(Ok(WatchMandateEventsResponse {
+                                            event: buffa::MessageField::some(ev),
+                                            ..Default::default()
+                                        }))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    },
+                    _ = status_tick.tick() => {
+                        let check = {
+                            state.db.lock().ok().and_then(|conn| {
+                                let st: i32 = conn
+                                    .query_row(
+                                        "SELECT status FROM mandates WHERE mandate_id = ?1",
+                                        params![&mandate_id],
+                                        |r| r.get(0),
+                                    )
+                                    .ok()?;
+                                if is_terminal(st) {
+                                    let tail = load_mandate_events(&conn, &mandate_id, last_sent_seq, 500)
+                                        .unwrap_or_default();
+                                    Some(tail)
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(tail) = check {
+                            for ev in tail {
+                                last_sent_seq = last_sent_seq.max(ev.seq);
+                                let _ = tx
+                                    .send(Ok(WatchMandateEventsResponse {
+                                        event: buffa::MessageField::some(ev),
+                                        ..Default::default()
+                                    }))
+                                    .await;
+                            }
+                            // Mandate reached terminal state and all events flushed -> close stream!
+                            return;
+                        }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
@@ -519,11 +616,11 @@ impl MandateControlService for MandateControlServiceImpl {
             (mandate_id, local_path, size_bytes, fp_algo, fp_val, mime_type)
         };
 
-        let mut file = std::fs::File::open(PathBuf::from(&local_path))
+        let mut file = tokio::fs::File::open(PathBuf::from(&local_path))
+            .await
             .map_err(|e| ConnectError::not_found(format!("artifact file missing: {e}")))?;
 
-        let mut frames = Vec::new();
-        frames.push(Ok(DownloadMandateArtifactResponse {
+        let header_frame = DownloadMandateArtifactResponse {
             payload: Some(download_mandate_artifact_response::Payload::Header(
                 Box::new(MandateArtifactHeader {
                     spool_id,
@@ -539,24 +636,42 @@ impl MandateControlService for MandateControlServiceImpl {
                 }),
             )),
             ..Default::default()
-        }));
+        };
 
-        let mut buf = vec![0u8; ARTIFACT_CHUNK_SIZE];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| ConnectError::internal(format!("read artifact file: {e}")))?;
-            if n == 0 {
-                break;
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<Result<DownloadMandateArtifactResponse, ConnectError>>(8);
+        tokio::spawn(async move {
+            if tx.send(Ok(header_frame)).await.is_err() {
+                return;
             }
-            frames.push(Ok(DownloadMandateArtifactResponse {
-                payload: Some(download_mandate_artifact_response::Payload::Chunk(
-                    buf[..n].to_vec(),
-                )),
-                ..Default::default()
-            }));
-        }
+            let mut buf = vec![0u8; ARTIFACT_CHUNK_SIZE];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let frame = DownloadMandateArtifactResponse {
+                            payload: Some(download_mandate_artifact_response::Payload::Chunk(
+                                buf[..n].to_vec(),
+                            )),
+                            ..Default::default()
+                        };
+                        if tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(ConnectError::internal(format!(
+                                "read artifact file: {e}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
 
-        Ok(Response::new(Box::pin(futures::stream::iter(frames))))
+        let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        Ok(Response::new(Box::pin(stream)))
     }
 }

@@ -35,6 +35,29 @@ pub fn ensure_today_budget_row(conn: &Connection) -> Result<String, ConnectError
     Ok(day)
 }
 
+/// Check whether today's OCO daily budget circuit breaker is currently tripped.
+pub fn is_oco_tripped(conn: &Connection) -> Result<bool, ConnectError> {
+    let day = ensure_today_budget_row(conn)?;
+    let tripped: i32 = conn
+        .query_row(
+            "SELECT circuit_breaker_tripped FROM oco_budget_daily WHERE window_date_utc = ?1",
+            params![&day],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(tripped != 0)
+}
+
+/// Reject new mandate intake if the daily OCO budget circuit breaker is tripped.
+pub fn ensure_oco_not_tripped(conn: &Connection) -> Result<(), ConnectError> {
+    if is_oco_tripped(conn)? {
+        return Err(ConnectError::resource_exhausted(
+            "OCO daily budget circuit breaker is tripped; refusing new mandates until reset",
+        ));
+    }
+    Ok(())
+}
+
 /// Increment daily OCO task count on mandate submission.
 pub fn record_oco_task_started(conn: &Connection) -> Result<(), ConnectError> {
     let day = ensure_today_budget_row(conn)?;

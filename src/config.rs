@@ -46,9 +46,29 @@ impl Config {
             std::env::var("ORDO_SPOOL_DIR").unwrap_or_else(|_| "./spool".into()),
         );
 
+        let dev_mode = matches!(
+            std::env::var("ORDO_DEV_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes"
+        );
+
         let tokens = match std::env::var("ORDO_TOKENS_JSON") {
             Ok(raw) if !raw.trim().is_empty() => parse_tokens_json(&raw)?,
-            _ => default_dev_tokens(),
+            _ if dev_mode => {
+                tracing::warn!(
+                    "ORDO_DEV_MODE=1 enabled without ORDO_TOKENS_JSON: loading insecure dev tokens!"
+                );
+                default_dev_tokens()
+            }
+            _ => {
+                return Err(
+                    "ORDO_TOKENS_JSON is required (fail-closed). Set ORDO_DEV_MODE=1 explicitly for local dev."
+                        .into(),
+                );
+            }
         };
 
         Ok(Self {
@@ -63,6 +83,15 @@ impl Config {
     }
 
     pub fn for_tests(db_path: PathBuf, spool_dir: PathBuf) -> Self {
+        let mut tokens = default_dev_tokens();
+        tokens.insert(
+            "bound-oracle-token".into(),
+            TokenPrincipal {
+                label: "oracle-exec-01".into(),
+                scopes: HashSet::from([AuthScope::RunnerRegister, AuthScope::RunnerLease]),
+                bound_node_id: Some("oracle-exec-01".into()),
+            },
+        );
         Self {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             db_path,
@@ -70,7 +99,7 @@ impl Config {
             max_spool_blob_bytes: 5 * 1024 * 1024,
             max_spool_total_bytes: 64 * 1024 * 1024,
             heartbeat_interval_seconds: 15,
-            tokens: default_dev_tokens(),
+            tokens,
         }
     }
 }

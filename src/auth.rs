@@ -72,6 +72,24 @@ pub async fn require_scope_middleware(
     next.run(req).await
 }
 
+/// Enforce node-identity binding: if the authenticated runner token is bound to a specific
+/// `bound_node_id`, reject any attempt to act on behalf of another `node_id`.
+pub fn enforce_bound_node(
+    ctx: &connectrpc::RequestContext,
+    claimed_node_id: &str,
+) -> Result<(), connectrpc::ConnectError> {
+    if let Some(principal) = ctx.extensions().get::<TokenPrincipal>()
+        && let Some(bound) = &principal.bound_node_id
+        && bound != claimed_node_id
+    {
+        return Err(connectrpc::ConnectError::permission_denied(format!(
+            "token '{}' is bound to node_id '{}', cannot act as '{}'",
+            principal.label, bound, claimed_node_id
+        )));
+    }
+    Ok(())
+}
+
 fn connect_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response<Body> {
     let payload = json!({
         "code": code,

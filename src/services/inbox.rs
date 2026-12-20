@@ -134,27 +134,45 @@ fn apply_approval_in_tx(
 ) -> Result<ApprovalActionResult, ConnectError> {
     let new_status = action_to_status(action_i32)?;
 
-    let row: Option<(Option<String>, String)> = tx
+    let row: Option<(Option<String>, String, i32)> = tx
         .query_row(
-            "SELECT mandate_id, artifacts_json FROM triage_items WHERE triage_id = ?1",
+            "SELECT mandate_id, artifacts_json, status FROM triage_items WHERE triage_id = ?1",
             params![triage_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| ConnectError::internal(format!("lookup triage_item: {e}")))?;
 
-    let Some((linked_mandate_id, artifacts_json)) = row else {
+    let Some((linked_mandate_id, artifacts_json, current_status)) = row else {
         return Err(ConnectError::not_found(format!(
             "triage item '{triage_id}' not found"
         )));
     };
 
-    tx.execute(
-        "UPDATE triage_items SET status = ?1, resolution_action = ?2, resolved_at = ?3 \
-         WHERE triage_id = ?4",
-        params![new_status as i32, action_i32, now_iso, triage_id],
-    )
-    .map_err(|e| ConnectError::internal(format!("update triage_item: {e}")))?;
+    if current_status != TriageStatus::PendingReview as i32 {
+        return Err(ConnectError::failed_precondition(format!(
+            "triage item '{triage_id}' has already been resolved (status={current_status})"
+        )));
+    }
+
+    let updated = tx
+        .execute(
+            "UPDATE triage_items SET status = ?1, resolution_action = ?2, resolved_at = ?3 \
+             WHERE triage_id = ?4 AND status = ?5",
+            params![
+                new_status as i32,
+                action_i32,
+                now_iso,
+                triage_id,
+                TriageStatus::PendingReview as i32
+            ],
+        )
+        .map_err(|e| ConnectError::internal(format!("update triage_item: {e}")))?;
+    if updated == 0 {
+        return Err(ConnectError::failed_precondition(format!(
+            "triage item '{triage_id}' was resolved concurrently"
+        )));
+    }
 
     let mut spawned_mandate_ids = Vec::new();
 
@@ -408,6 +426,37 @@ impl InboxService for InboxServiceImpl {
                 None,
                 50,
             )?;
+
+            // Reuse the latest unexpired digest if the pending triage set has not changed
+            // (keeps GetLatestDigest idempotent / avoids invalidating sent email reply codes).
+            let current_ids: Vec<&str> = items.iter().map(|i| i.triage_id.as_str()).collect();
+            let existing_latest: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload_bytes FROM digests \
+                     WHERE callbacks_expire_at > ?1 \
+                     ORDER BY generated_at DESC LIMIT 1",
+                    params![now.to_rfc3339()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ConnectError::internal(format!("query latest digest: {e}")))?;
+
+            if let Some(saved_bytes) = existing_latest
+                && let Ok(saved_digest) = DigestPayload::decode_from_slice(&saved_bytes)
+            {
+                let saved_ids: Vec<&str> = saved_digest
+                    .items
+                    .iter()
+                    .map(|i| i.triage_id.as_str())
+                    .collect();
+                if saved_ids == current_ids {
+                    tx.commit().ok();
+                    return Ok(Response::new(GetLatestDigestResponse {
+                        digest: MessageField::some(saved_digest),
+                        ..Default::default()
+                    }));
+                }
+            }
 
             let mut callbacks = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {

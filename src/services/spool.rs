@@ -1,4 +1,4 @@
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use connectrpc::{
 use futures::StreamExt;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use yezelhlev::common::v1::{ContentFingerprint, HashAlgorithm};
 use yezelhlev::connect::ordo::orgy::v1::SpoolService;
 use yezelhlev::ordo::orgy::v1::{
@@ -17,6 +18,7 @@ use yezelhlev::ordo::orgy::v1::{
     UploadSpoolBlobResponse, download_spool_blob_response, upload_spool_blob_request,
 };
 
+use crate::auth::enforce_bound_node;
 use crate::services::helpers::{now_iso_and_ts, ts_to_iso};
 use crate::state::AppState;
 
@@ -30,7 +32,7 @@ pub struct SpoolServiceImpl {
 impl SpoolService for SpoolServiceImpl {
     async fn upload_spool_blob<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         mut requests: InboundStream<UploadSpoolBlobRequest>,
     ) -> ServiceResult<UploadSpoolBlobResponse> {
         let first = requests
@@ -46,6 +48,7 @@ impl SpoolService for SpoolServiceImpl {
                 ));
             }
         };
+        enforce_bound_node(&ctx, &header.node_id)?;
 
         let purpose_i32 = header.purpose.to_i32();
         if header.idempotency_key.is_empty()
@@ -237,15 +240,16 @@ impl SpoolService for SpoolServiceImpl {
             row.ok_or_else(|| ConnectError::not_found("active spool blob not found"))?
         };
 
-        let mut file = std::fs::File::open(PathBuf::from(&local_path))
+        let mut file = tokio::fs::File::open(PathBuf::from(&local_path))
+            .await
             .map_err(|e| ConnectError::not_found(format!("spool file missing: {e}")))?;
         if req.offset_bytes > 0 {
-            file.seek(SeekFrom::Start(req.offset_bytes))
+            file.seek(std::io::SeekFrom::Start(req.offset_bytes))
+                .await
                 .map_err(|e| ConnectError::invalid_argument(format!("invalid offset: {e}")))?;
         }
 
-        let mut frames = Vec::new();
-        frames.push(Ok(DownloadSpoolBlobResponse {
+        let header_frame = DownloadSpoolBlobResponse {
             payload: Some(download_spool_blob_response::Payload::Header(Box::new(
                 SpoolDownloadHeader {
                     spool_id: req.spool_id,
@@ -260,33 +264,50 @@ impl SpoolService for SpoolServiceImpl {
                 },
             ))),
             ..Default::default()
-        }));
+        };
 
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| ConnectError::internal(format!("read spool file: {e}")))?;
-            if n == 0 {
-                break;
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<Result<DownloadSpoolBlobResponse, ConnectError>>(8);
+        tokio::spawn(async move {
+            if tx.send(Ok(header_frame)).await.is_err() {
+                return;
             }
-            frames.push(Ok(DownloadSpoolBlobResponse {
-                payload: Some(download_spool_blob_response::Payload::Chunk(
-                    buf[..n].to_vec(),
-                )),
-                ..Default::default()
-            }));
-        }
+            let mut buf = vec![0u8; CHUNK_SIZE];
+            loop {
+                match file.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let frame = DownloadSpoolBlobResponse {
+                            payload: Some(download_spool_blob_response::Payload::Chunk(
+                                buf[..n].to_vec(),
+                            )),
+                            ..Default::default()
+                        };
+                        if tx.send(Ok(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(ConnectError::internal(format!("read spool file: {e}"))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
 
-        Ok(Response::new(Box::pin(futures::stream::iter(frames))))
+        let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn acknowledge_spool_ingest<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, AcknowledgeSpoolIngestRequest>,
     ) -> ServiceResult<AcknowledgeSpoolIngestResponse> {
         let req = request.to_owned_message();
+        enforce_bound_node(&ctx, &req.node_id)?;
         let local_path: Option<String> = {
             let conn = self
                 .state

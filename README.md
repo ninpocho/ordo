@@ -8,6 +8,9 @@
 ```powershell
 # 确保 sibling 目录 ../yezelhlev 已跑过 `pnpm run check` 生成 Rust SDK
 cargo test
+
+# 本地开发需显式开启 ORDO_DEV_MODE=1（生产必须配置 ORDO_TOKENS_JSON，缺失时 Fail-closed 拒绝启动）
+$env:ORDO_DEV_MODE = "1"
 cargo run
 ```
 
@@ -18,4 +21,5 @@ cargo run
 | `ORDO_BIND` | `127.0.0.1:8080` | 监听地址（生产仅监听私网/回环） |
 | `ORDO_DB_PATH` | `./ordo.db` | SQLite 主账本路径（自动开启 WAL） |
 | `ORDO_SPOOL_DIR` | `./spool` | 受限 Spool 暂存目录 |
-| `ORDO_TOKENS_JSON` | 开发默认 Token | JSON 数组配置 Bearer Token、权限 Scope 与可选 `bound_node_id` |
+| `ORDO_TOKENS_JSON` | 必填（Fail-closed） | JSON 数组配置 Bearer Token、权限 Scope 与可选 `bound_node_id`（强校验跨节点防冒充） |
+| `ORDO_DEV_MODE` | 未启用 | 设为 `1`/`true` 才允许无 `ORDO_TOKENS_JSON` 时回退到开发默认 Token |
